@@ -304,6 +304,9 @@ class RunManager:
             def mark_stale(stage: str, message: str) -> None:
                 row = state["stages"][stage]
                 if row.get("status") not in ("not_started", "skipped"):
+                    if row.get("status") != "stale":
+                        row["pre_stale_status"] = row.get("status")
+                        row["pre_stale_review_status"] = row.get("review_status")
                     row.update({"status": "stale", "review_status": "needed" if STAGE_INFO[stage]["review"] else "not_needed", "progress": None, "message": message})
 
             if "first_serve_sec" in changed:
@@ -405,8 +408,41 @@ class RunManager:
                     missing.append("Add models/yolox_s.onnx (see the installation guide)")
             elif not self.artifact(run_id, item).is_file():
                 missing.append(item)
-        # Existing files can be stale after an upstream rerun. Keep manual stage
-        # launches available, but require users to rerun stale producers first.
+    def _evaluate_stage_checks(self, run_id: str, stage: str) -> tuple[list[str], list[str]]:
+        state = self.read_state(run_id)
+        run_dir = safe_run_dir(run_id)
+        missing: list[str] = []
+        warnings: list[str] = []
+        missing_items: set[str] = set()
+        for item in DEPENDENCIES[stage]:
+            if item == "source_video":
+                if not state.get("source_video") or not (run_dir / state["source_video"]).is_file():
+                    missing.append("Upload the match video")
+                    missing_items.add(item)
+            elif item == "tracknet":
+                settings = state["settings"]
+                for label, key in (("TrackNet source", "tracknet_repo"), ("TrackNet Python", "tracknet_python"), ("TrackNet checkpoint", "tracknet_checkpoint")):
+                    if not settings.get(key) or not Path(settings[key]).expanduser().is_file() and key != "tracknet_repo":
+                        missing.append(f"Set a valid {label} path in match settings")
+                        missing_items.add(item)
+                if settings.get("tracknet_repo") and not (Path(settings["tracknet_repo"]).expanduser() / "predict.py").is_file():
+                    missing.append("TrackNet source folder must contain predict.py")
+                    missing_items.add(item)
+            elif item == "pose_model":
+                path = Path(state["settings"].get("pose_model", "")).expanduser()
+                if not path.is_file():
+                    missing.append("Set a valid MediaPipe pose model path")
+                    missing_items.add(item)
+            elif item == "yolox_model":
+                if not (ROOT / "models" / "yolox_s.onnx").is_file():
+                    missing.append("Add models/yolox_s.onnx (see the installation guide)")
+                    missing_items.add(item)
+            elif not self.artifact(run_id, item).is_file():
+                missing.append(item)
+                missing_items.add(item)
+        # Existing files can be stale after an upstream rerun. Warn users which
+        # upstream outputs are stale or older, without disabling stages whose
+        # required files already exist on disk.
         producer = {
             "match-720p.mp4": "stage0", "dets.json": "stage1",
             "court_calibration.json": "stage2", "players.json": "stage3",
@@ -416,31 +452,50 @@ class RunManager:
             "pose_stats.json": "stage8", "pickups.json": "stage9",
             "report_data.json": "stage10",
         }
+        stale_warned: set[str] = set()
         for item in DEPENDENCIES[stage]:
+            if item in missing_items:
+                continue
             producing_stage = producer.get(item)
             if producing_stage and state["stages"][producing_stage]["status"] == "stale":
-                missing.append(f"Rerun {STAGE_INFO[producing_stage]['label']} because its output is stale")
+                warnings.append(f"{STAGE_INFO[producing_stage]['label']} is marked for rerun; existing {item} will be used")
+                stale_warned.add(producing_stage)
+        stage_row = state["stages"][stage]
+        stage_has_run = stage_row.get("status") not in ("not_started", None)
         for prerequisite, require_review in STAGE_PREREQUISITES.get(stage, []):
             row = state["stages"][prerequisite]
             status = row.get("status")
             if status == "needs_attention":
                 missing.append(f"Resolve {STAGE_INFO[prerequisite]['label']} score issues before continuing")
+            elif status == "stale":
+                if prerequisite not in stale_warned:
+                    warnings.append(f"{STAGE_INFO[prerequisite]['label']} is marked for rerun; existing outputs will be used")
             elif status != "completed":
                 missing.append(f"Complete {STAGE_INFO[prerequisite]['label']} first (current status: {status or 'unknown'})")
             elif require_review and row.get("review_status") != "done":
-                missing.append(f"Complete the {STAGE_INFO[prerequisite]['label']} browser review first")
+                if stage_has_run or row.get("reviewed_at"):
+                    warnings.append(f"{STAGE_INFO[prerequisite]['label']} has a pending browser review")
+                else:
+                    missing.append(f"Complete the {STAGE_INFO[prerequisite]['label']} browser review first")
 
         settings = state["settings"]
         if settings.get("tracknet_enabled"):
             tracknet_consumers = {"stage4", "stage6", "stage7", "stage9", "stage11"}
             if stage in tracknet_consumers:
                 row = state["stages"]["stage3a"]
-                if row.get("status") != "completed":
+                shuttle_exists = (run_dir / "shuttle_tracks.json").is_file()
+                if not shuttle_exists:
+                    missing.append("shuttle_tracks.json is missing; rerun Stage 3A")
+                elif row.get("status") == "stale":
+                    if "stage3a" not in stale_warned:
+                        warnings.append("Stage 3A TrackNet is marked for rerun; existing shuttle_tracks.json will be used")
+                elif row.get("status") != "completed":
                     missing.append("Complete Stage 3A TrackNet first because shuttle tracking is enabled")
                 elif row.get("review_status") != "done":
-                    missing.append("Complete the Stage 3A shuttle preview review first")
-                if not (run_dir / "shuttle_tracks.json").is_file():
-                    missing.append("shuttle_tracks.json is missing; rerun Stage 3A")
+                    if stage_has_run or row.get("reviewed_at"):
+                        warnings.append("Stage 3A shuttle preview review is pending")
+                    else:
+                        missing.append("Complete the Stage 3A shuttle preview review first")
             if stage == "stage7" and not (run_dir / "net_plane_calibration.json").is_file():
                 missing.append("Calibrate the Stage 7 net plane before movement analysis")
             elif stage == "stage7" and state.get("net_plane_calibration_review_status") != "done":
@@ -457,18 +512,96 @@ class RunManager:
                     missing.append("Could not read Stage 5 score validation; rerun Stage 5")
         if stage == "stage11" and settings.get("ai_coach_enabled"):
             row = state["stages"]["stage10a"]
-            if row.get("status") != "completed":
+            if row.get("status") == "stale":
+                warnings.append("Stage 10A AI coach is marked for rerun; existing outputs will be used if available")
+            elif row.get("status") != "completed":
                 missing.append("Complete Stage 10A AI coach before rendering the configured video")
             elif row.get("review_status") != "done":
-                missing.append("Complete the Stage 10A narrative review first")
-        return missing
+                if stage_has_run or row.get("reviewed_at"):
+                    warnings.append("Stage 10A narrative review is pending")
+                else:
+                    missing.append("Complete the Stage 10A narrative review first")
 
-    def invalidate(self, state: dict[str, Any], stage: str) -> None:
+        stage_time = stage_row.get("finished_at") or stage_row.get("reviewed_at")
+        if stage_row.get("status") == "completed" and stage_time:
+            for upstream in STAGE_ORDER:
+                if stage not in INVALIDATES.get(upstream, []):
+                    continue
+                up_row = state["stages"][upstream]
+                if up_row.get("status") not in ("completed", "running", "stale"):
+                    continue
+                candidates = [up_row.get("finished_at"), up_row.get("started_at")]
+                if upstream not in INSPECTION_ONLY_REVIEWS:
+                    candidates.append(up_row.get("reviewed_at"))
+                up_times = [t for t in candidates if t]
+                if up_times and max(up_times) > stage_time:
+                    warnings.append(f"Affected by newer {STAGE_INFO[upstream]['label']} change; existing output may be out of date")
+
+        deduped_warnings = list(dict.fromkeys(warnings))
+        return missing, deduped_warnings
+
+    def check_dependencies(self, run_id: str, stage: str) -> list[str]:
+        return self._evaluate_stage_checks(run_id, stage)[0]
+
+    def check_warnings(self, run_id: str, stage: str) -> list[str]:
+        return self._evaluate_stage_checks(run_id, stage)[1]
+
+    def invalidate(self, state: dict[str, Any], stage: str, targets: set[str] | None = None) -> list[str]:
+        affected: list[str] = []
         for downstream in INVALIDATES[stage]:
+            if targets is not None and downstream not in targets:
+                continue
             if downstream in state["stages"]:
                 old = state["stages"][downstream]
                 if old.get("status") not in ("not_started", "skipped"):
+                    if old.get("status") != "stale":
+                        old["pre_stale_status"] = old.get("status")
+                        old["pre_stale_review_status"] = old.get("review_status")
                     old.update({"status": "stale", "review_status": "needed" if STAGE_INFO[downstream]["review"] else "not_needed", "progress": None, "message": f"Needs rerun because {stage} changed."})
+                    affected.append(downstream)
+        return affected
+
+    def set_stage_rerun(self, run_id: str, stage: str, rerun: bool) -> dict[str, Any]:
+        if stage not in STAGE_INFO:
+            raise ValueError(f"unknown stage: {stage}")
+        with self.lock:
+            if self.worker_busy or self.review_busy:
+                raise ValueError("wait for the active stage or review save to finish")
+            state = self.read_state(run_id)
+            row = state["stages"].get(stage)
+            if not row:
+                raise ValueError(f"unknown stage: {stage}")
+            if rerun:
+                if row.get("status") in ("not_started", "skipped"):
+                    raise ValueError(f"{stage} has not run yet")
+                if row.get("status") != "stale":
+                    row["pre_stale_status"] = row.get("status")
+                    row["pre_stale_review_status"] = row.get("review_status")
+                row.update({
+                    "status": "stale",
+                    "review_status": "needed" if STAGE_INFO[stage]["review"] else "not_needed",
+                    "progress": None,
+                    "message": "Marked for rerun.",
+                })
+            else:
+                if row.get("status") != "stale":
+                    raise ValueError(f"{stage} is not marked stale")
+                restored_status = row.pop("pre_stale_status", "completed")
+                if restored_status not in ("completed", "needs_attention", "failed", "stopped", "interrupted"):
+                    restored_status = "completed"
+                default_review = (
+                    "done"
+                    if (restored_status == "completed" and row.get("reviewed_at") and STAGE_INFO[stage]["review"])
+                    else ("needed" if STAGE_INFO[stage]["review"] else "not_needed")
+                )
+                restored_review = row.pop("pre_stale_review_status", default_review)
+                row.update({
+                    "status": restored_status,
+                    "review_status": restored_review,
+                    "message": "Kept existing output; skipped rerun.",
+                })
+            self.save_state(state)
+            return state
 
     def stage_command(self, run_id: str, stage: str, options: dict[str, Any]) -> list[str]:
         state = self.read_state(run_id)
@@ -583,7 +716,7 @@ class RunManager:
             return [*command, *overwrite]
         raise ValueError(f"unknown stage: {stage}")
 
-    def run_stage(self, run_id: str, stage: str, options: dict[str, Any] | None = None) -> None:
+    def run_stage(self, run_id: str, stage: str, options: dict[str, Any] | None = None, invalidate_stages: list[str] | None = None) -> None:
         if stage not in STAGE_INFO or stage in ("stage2",):
             raise ValueError("choose an executable stage; calibration is performed in the browser")
         options = options or {}
@@ -618,8 +751,11 @@ class RunManager:
                     old.unlink(missing_ok=True)
             if stage == "stage4" and run_id in self.serve_apps:
                 self.serve_apps.pop(run_id).close()
-            self.invalidate(state, stage)
+            targets = set(invalidate_stages) if invalidate_stages is not None else None
+            self.invalidate(state, stage, targets=targets)
             stage_state = state["stages"][stage]
+            stage_state.pop("pre_stale_status", None)
+            stage_state.pop("pre_stale_review_status", None)
             stage_state.update({"status": "running", "review_status": "not_needed", "progress": None, "progress_total_seconds": None, "progress_total_frames": None, "message": "Starting…", "started_at": utc_now(), "finished_at": None})
             if stage == "stage11":
                 stage_state["output_file"] = Path(command[7]).name
@@ -1059,7 +1195,13 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
             else "not_needed"
         )
         state["stages"] = {
-            key: {**row, "info": STAGE_INFO[key], "missing": self.manager.check_dependencies(run_id, key)}
+            key: {
+                **row,
+                "info": STAGE_INFO[key],
+                "missing": self.manager.check_dependencies(run_id, key),
+                "warnings": self.manager.check_warnings(run_id, key),
+                "invalidates": INVALIDATES[key],
+            }
             for key, row in state["stages"].items()
         }
         return state
@@ -1224,7 +1366,7 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
                 state = self.manager.create_run(self.read_json())
                 self.send_json(state, 201)
                 return
-            match = re.fullmatch(r"/api/runs/([a-z0-9-]+)/(upload|settings|stage|stop|continue|reviewed|review/(stage[0-9a]+)|calibration/(court|net-plane)|stage4/api/save)", path)
+            match = re.fullmatch(r"/api/runs/([a-z0-9-]+)/(upload|settings|stage|stage-rerun|stop|continue|reviewed|review/(stage[0-9a]+)|calibration/(court|net-plane)|stage4/api/save)", path)
             if not match:
                 self.send_json({"error": "not found"}, 404)
                 return
@@ -1244,8 +1386,21 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
                 options = payload.get("options", {})
                 if not isinstance(options, dict):
                     raise ValueError("stage options must be an object")
-                self.manager.run_stage(run_id, stage, options)
+                invalidate_stages = payload.get("invalidate_stages")
+                if invalidate_stages is not None:
+                    if not isinstance(invalidate_stages, list) or not all(isinstance(item, str) for item in invalidate_stages):
+                        raise ValueError("invalidate_stages must be a list of stage names")
+                self.manager.run_stage(run_id, stage, options, invalidate_stages=invalidate_stages)
                 self.send_json({"ok": True, "state": self.run_state(run_id)}, 202)
+                return
+            if action == "stage-rerun":
+                payload = self.read_json()
+                stage = str(payload.get("stage", ""))
+                rerun = payload.get("rerun")
+                if not isinstance(rerun, bool):
+                    raise ValueError("rerun must be true or false")
+                self.manager.set_stage_rerun(run_id, stage, rerun)
+                self.send_json({"ok": True, "state": self.run_state(run_id)})
                 return
             if action == "stop":
                 self.manager.stop(run_id)
@@ -1288,7 +1443,10 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
                     result = app.save(self.read_json(2_000_000))
                     with self.manager.lock:
                         state = self.manager.read_state(run_id)
-                        state["stages"]["stage4"].update({"status": "completed", "review_status": "done", "message": "Serve and score review saved."})
+                        stage4_row = state["stages"]["stage4"]
+                        stage4_row.pop("pre_stale_status", None)
+                        stage4_row.pop("pre_stale_review_status", None)
+                        stage4_row.update({"status": "completed", "review_status": "done", "reviewed_at": utc_now(), "message": "Serve and score review saved."})
                         self.manager.invalidate(state, "stage4")
                         self.manager.save_state(state)
                     self.send_json(result)
@@ -1314,6 +1472,11 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
         video = run_dir / "match-720p.mp4"
         timestamp = float(payload.get("frame_time_sec", 0))
         frame, actual_time, _fps = frame_at(video, timestamp)
+        invalidate_stages = payload.get("invalidate_stages")
+        if invalidate_stages is not None:
+            if not isinstance(invalidate_stages, list) or not all(isinstance(item, str) for item in invalidate_stages):
+                raise ValueError("invalidate_stages must be a list of stage names")
+        targets = set(invalidate_stages) if invalidate_stages is not None else None
         if kind == "court":
             raw_clicks = payload.get("clicks")
             omitted = payload.get("omitted", [])
@@ -1341,8 +1504,10 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
                 state["net_plane_calibration_review_status"] = "not_needed"
                 state.pop("net_plane_calibration_reviewed_at", None)
                 row = state["stages"]["stage2"]
-                row.update({"status": "completed", "review_status": "needed", "progress": 100, "message": f"Court calibration saved; inspect the overlay (RMS {rms:.2f}px)."})
-                self.manager.invalidate(state, "stage2")
+                row.pop("pre_stale_status", None)
+                row.pop("pre_stale_review_status", None)
+                row.update({"status": "completed", "review_status": "needed", "progress": 100, "finished_at": utc_now(), "message": f"Court calibration saved; inspect the overlay (RMS {rms:.2f}px)."})
+                self.manager.invalidate(state, "stage2", targets=targets)
                 self.manager.save_state(state)
             self.send_json({"ok": True, "rms_error_px": rms, "overlay": f"/api/runs/{run_id}/file?path=court_overlay.png"})
             return
@@ -1350,7 +1515,8 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
         if not calibration_path.is_file():
             raise ValueError("complete Stage 2 court calibration first")
         state = self.manager.read_state(run_id)
-        if state["stages"]["stage2"].get("status") != "completed" or state["stages"]["stage2"].get("review_status") == "needed":
+        stage2_row = state["stages"]["stage2"]
+        if stage2_row.get("status") not in ("completed", "stale") or (stage2_row.get("review_status") == "needed" and not stage2_row.get("reviewed_at")):
             raise ValueError("complete and review Stage 2 court calibration before calibrating the net plane")
         court = json.loads(calibration_path.read_text(encoding="utf-8"))
         court_size = court.get("court_size_m", {})
@@ -1408,9 +1574,12 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
             state["net_plane_calibration_review_status"] = "needed"
             state.pop("net_plane_calibration_reviewed_at", None)
             movement = state["stages"]["stage7"]
-            if movement.get("status") not in ("not_started", "skipped"):
+            if movement.get("status") not in ("not_started", "skipped") and (targets is None or "stage7" in targets):
+                if movement.get("status") != "stale":
+                    movement["pre_stale_status"] = movement.get("status")
+                    movement["pre_stale_review_status"] = movement.get("review_status")
                 movement.update({"status": "stale", "review_status": "needed", "message": "Rerun movement analysis after changing net-plane calibration."})
-            self.manager.invalidate(state, "stage7")
+            self.manager.invalidate(state, "stage7", targets=targets)
             self.manager.save_state(state)
         self.send_json({"ok": True, "preview": f"/api/runs/{run_id}/file?path=net_plane_calibration.preview.jpg"})
 

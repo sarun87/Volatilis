@@ -64,6 +64,7 @@ class ServeReviewApp:
         self.review_dir = review_dir
         self.manual_review_path = manual_review_path
         self.reviewed_serves_path = reviewed_serves_path
+        self.annotation_path = review_dir.parent / "serve_annotations.json"
         self.serve_data = read_object(serves_path)
         self.players_data = read_object(players_path)
         self.video_frames = self.players_data.get("frames", [])
@@ -87,6 +88,16 @@ class ServeReviewApp:
         self._make_candidate_assets()
         self._make_candidate_zoom_assets()
         self.state = self._initial_state()
+        self.state["annotation_events"] = self._load_annotations()
+
+    def _load_annotations(self) -> list[dict[str, Any]]:
+        if not self.annotation_path.is_file():
+            return []
+        data = read_object(self.annotation_path)
+        events = data.get("events", [])
+        if not isinstance(events, list):
+            raise ValueError("serve_annotations.json needs an events array")
+        return [dict(event) for event in events if isinstance(event, dict)]
 
     def close(self) -> None:
         self.video_capture.release()
@@ -252,16 +263,22 @@ class ServeReviewApp:
         reviewed_by_id: dict[int, dict[str, Any]] = {}
         if self.reviewed_serves_path.is_file():
             reviewed_data = read_object(self.reviewed_serves_path)
-            for event in reviewed_data.get("events", []):
-                if isinstance(event, dict):
-                    reviewed_by_id[candidate_id(event)] = event
-            accepted_ids = set(reviewed_by_id)
+            if reviewed_data.get("source") != "user_video_annotation":
+                for event in reviewed_data.get("events", []):
+                    if isinstance(event, dict):
+                        reviewed_by_id[candidate_id(event)] = event
+                accepted_ids = set(reviewed_by_id)
+            else:
+                accepted_ids = {candidate_id(event) for event in raw_events if isinstance(event, dict)}
         else:
             accepted_ids = {candidate_id(event) for event in raw_events if isinstance(event, dict)}
 
         prior_review: dict[str, Any] = {}
         if self.manual_review_path.is_file():
             prior_review = read_object(self.manual_review_path)
+            if prior_review.get("source") == "user_video_annotation":
+                prior_review = {}
+        annotation_data = read_object(self.annotation_path) if self.annotation_path.is_file() else {}
         prior_rows = prior_review.get("serves", [])
         prior_candidate_rows: dict[int, dict[str, Any]] = {}
         prior_rows = prior_rows if isinstance(prior_rows, list) else []
@@ -370,6 +387,8 @@ class ServeReviewApp:
                 "O": initial_score.get("O", 0),
             },
             "final_point_winner": prior_review.get("final_point_winner"),
+            "annotation_initial_score": annotation_data.get("initial_score"),
+            "annotation_final_point_winner": annotation_data.get("final_point_winner"),
             "paths": {
                 "reviewed_serves": str(self.reviewed_serves_path),
                 "manual_review": str(self.manual_review_path),
@@ -614,6 +633,8 @@ class ServeReviewApp:
 
         write_json_atomic(self.reviewed_serves_path, reviewed_serves)
         write_json_atomic(self.manual_review_path, manual_review)
+        self.annotation_path.unlink(missing_ok=True)
+        self.state["annotation_events"] = []
         self.state = self._state_from_saved(edits_by_id, entries, initial_score, final_winner)
         return {
             "message": "Review saved. Use serves_reviewed.json and manual_score_review.json for Stage 5.",
@@ -621,6 +642,121 @@ class ServeReviewApp:
             "manual_review": str(self.manual_review_path),
             "point_count": len(review_rows),
             "accepted_candidate_count": len(accepted_events),
+        }
+
+    def save_annotations(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_events = payload.get("events")
+        if not isinstance(raw_events, list) or not raw_events:
+            raise ValueError("add serve and rally-end annotations before saving")
+        initial = payload.get("initial_score", {})
+        if not isinstance(initial, dict):
+            raise ValueError("initial_score must contain R and O")
+        initial_score = {}
+        for player in ("R", "O"):
+            value = initial.get(player)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"initial_score.{player} must be a non-negative integer")
+            initial_score[player] = value
+        winner = payload.get("final_point_winner") or None
+        if winner not in (None, "R", "O"):
+            raise ValueError("final point winner must be R, O, or blank")
+
+        events: list[dict[str, Any]] = []
+        previous_time = -1.0
+        current_serve: dict[str, Any] | None = None
+        serves: list[dict[str, Any]] = []
+        for index, raw in enumerate(raw_events):
+            if not isinstance(raw, dict):
+                raise ValueError("each annotation must be an object")
+            kind = raw.get("kind")
+            try:
+                timestamp = float(raw.get("t"))
+            except (TypeError, ValueError):
+                raise ValueError(f"annotation {index + 1} needs a timestamp") from None
+            if not math.isfinite(timestamp) or timestamp < 0 or timestamp > self.duration:
+                raise ValueError(f"annotation time must be between 0 and {self.duration:.3f}s")
+            timestamp = round(timestamp, 3)
+            if timestamp <= previous_time:
+                raise ValueError("annotation timestamps must increase strictly")
+            event: dict[str, Any] = {"kind": kind, "t": timestamp}
+            if kind == "serve":
+                if current_serve is not None:
+                    raise ValueError("mark the previous rally end before the next serve")
+                server, side = raw.get("server"), raw.get("side")
+                if server not in VALID_PLAYERS or side not in VALID_SIDES:
+                    raise ValueError("serve annotations need a valid player and service court")
+                event.update({"server": server, "side": side})
+                current_serve = event
+                serves.append(event)
+            elif kind == "rally_end":
+                if current_serve is None:
+                    raise ValueError("mark a serve before the rally end")
+                event["serve_n"] = len(serves)
+                current_serve["rally_end_sec"] = round(timestamp, 3)
+                current_serve = None
+            else:
+                raise ValueError(f"unknown annotation kind: {kind}")
+            events.append(event)
+            previous_time = timestamp
+        if current_serve is not None:
+            raise ValueError("mark the final rally end before saving")
+        if not serves:
+            raise ValueError("at least one serve is required")
+
+        reviewed_events = []
+        review_rows = []
+        score = dict(initial_score)
+        for index, serve in enumerate(serves, 1):
+            event = {
+                "n": index, "candidate_n": index, "t": serve["t"],
+                "start_t": serve["t"], "end_t": serve["t"],
+                "server": serve["server"], "receiver": "O" if serve["server"] == "R" else "R",
+                "side": serve["side"], "review_status": "user_video_annotation",
+                "annotation_source": "user_video_annotation",
+                "rally_end_sec": serve["rally_end_sec"],
+            }
+            reviewed_events.append(event)
+            review_rows.append({
+                "n": index, "candidate_n": index, "server": serve["server"],
+                "side": serve["side"], "score_before": dict(score),
+                "rally_end_sec": serve["rally_end_sec"],
+                "note": "Serve and shuttle landing annotated in playable video.",
+            })
+            if index < len(serves):
+                score[serves[index]["server"]] += 1
+        final_score = dict(score)
+        if winner:
+            final_score[winner] += 1
+
+        annotations = {
+            "schema_version": 1, "source": "user_video_annotation",
+            "video_name": self.video_path.name,
+            "video_duration_sec": round(self.duration, 3),
+            "initial_score": initial_score, "final_point_winner": winner,
+            "events": events,
+        }
+        reviewed = {
+            "source": "user_video_annotation", "events": reviewed_events,
+            "rejected_candidates": [], "reviewed_interactively": True,
+            "reviewed_with_local_ui": True,
+        }
+        manual = {
+            "score_order": "R-O", "initial_score": initial_score,
+            "serves": review_rows, "final_point_winner": winner,
+            "final_score": final_score,
+            "source": "user_video_annotation",
+            "notes": ["Serves, service courts, and rally ends annotated during video playback."],
+        }
+        write_json_atomic(self.annotation_path, annotations)
+        write_json_atomic(self.reviewed_serves_path, reviewed)
+        write_json_atomic(self.manual_review_path, manual)
+        self.state["annotation_events"] = events
+        return {
+            "message": "Video annotations saved and Stage 4 review completed.",
+            "annotation_file": str(self.annotation_path),
+            "reviewed_serves": str(self.reviewed_serves_path),
+            "manual_review": str(self.manual_review_path),
+            "serve_count": len(serves),
         }
 
     def _state_from_saved(
@@ -706,6 +842,9 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, cv2.error) as error:
                 self._send_json({"error": str(error)}, 400)
             return
+        if parsed.path == "/video":
+            self._send_video()
+            return
         if parsed.path.startswith("/assets/"):
             name = parsed.path.rsplit("/", 1)[-1]
             if not re.fullmatch(r"candidate_\d{4}(?:_zoom)?\.jpg", name):
@@ -720,7 +859,8 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/api/save":
+        request_path = urlparse(self.path).path
+        if request_path not in {"/api/save", "/api/save-annotations"}:
             self._send_json({"error": "not found"}, 404)
             return
         try:
@@ -730,10 +870,42 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 raise ValueError("request must be a JSON object")
-            result = self.app.save(payload)
+            result = self.app.save_annotations(payload) if request_path.endswith("save-annotations") else self.app.save(payload)
             self._send_json(result)
         except (ValueError, OSError, json.JSONDecodeError) as error:
             self._send_json({"error": str(error)}, 400)
+
+    def _send_video(self) -> None:
+        path = self.app.video_path
+        size = path.stat().st_size
+        value = self.headers.get("Range", "")
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
+        start, end, status = 0, size - 1, 200
+        if match:
+            first, last = match.groups()
+            if not first and not last:
+                self._send_json({"error": "invalid byte range"}, 416)
+                return
+            start = int(first) if first else max(0, size - int(last))
+            end = min(int(last), size - 1) if last and first else (start + int(last) - 1 if not first else size - 1)
+            if start >= size or end < start:
+                self.send_response(416); self.send_header("Content-Range", f"bytes */{size}"); self.end_headers(); return
+            status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with path.open("rb") as source:
+            source.seek(start)
+            remaining = length
+            while remaining:
+                chunk = source.read(min(1024 * 1024, remaining))
+                if not chunk: break
+                self.wfile.write(chunk); remaining -= len(chunk)
 
 
 def main() -> int:

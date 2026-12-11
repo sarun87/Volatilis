@@ -147,6 +147,17 @@ def estimate_rally_ends(
         )
         point["next_serve_t"] = round(next_start, 3) if index + 1 < len(points) else None
         start = float(point["serve_t"])
+        manual_end = point.get("rally_end_sec")
+        if manual_end is not None:
+            manual_end = float(manual_end)
+            if not math.isfinite(manual_end) or manual_end <= start or manual_end >= next_start:
+                raise ValueError(f"s{point['point_n']} annotated rally end must be after its serve and before the next serve")
+            point["rally_end_sec"] = round(manual_end, 3)
+            point["rally_duration_sec"] = round(manual_end - start, 3)
+            point["rally_end_method"] = "user_video_annotation_shuttle_landed_or_stopped"
+            point["rally_end_confidence"] = "manual"
+            point["rally_end_estimated"] = False
+            continue
         last_allowed = min(next_start - 0.2, start + 60.0)
         if last_allowed <= start:
             raise ValueError(f"s{point['point_n']} has no room before the next serve")
@@ -224,6 +235,9 @@ def estimate_rally_ends(
 def add_shuttle_evidence(points: list[dict[str, Any]], tracks: dict[str, Any]) -> None:
     """Attach raw-track coverage and a terminal-time comparison to each review row."""
     for point in points:
+        if point.get("rally_end_method") == "user_video_annotation_shuttle_landed_or_stopped":
+            point["tracknet_rally_end_refinement"] = {"status": "skipped_manual_annotation"}
+            continue
         start = point.get("serve_t")
         end = point.get("rally_end_sec")
         if not isinstance(start, (int, float)):
@@ -257,6 +271,9 @@ def refine_rally_ends_with_shuttle(
     last_track_time = float(tracks["frames"][-1]["t"]) if tracks["frames"] else 0.0
 
     for point in points:
+        if point.get("rally_end_method") == "user_video_annotation_shuttle_landed_or_stopped":
+            point["tracknet_rally_end_refinement"] = {"status": "skipped_manual_annotation"}
+            continue
         movement_end = point.get("rally_end_sec")
         start = point.get("serve_t")
         if not isinstance(movement_end, (int, float)) or not isinstance(start, (int, float)):
@@ -651,7 +668,7 @@ def main() -> int:
                     "review_end_t": round(float(boundary_point["t"]), 3),
                     "score_before": item.get("before"), "server": item.get("server"),
                     "winner": item.get("winner"), "score_after": item.get("after"),
-                    "rally_end_sec": None, "rally_duration_sec": None,
+                    "rally_end_sec": item.get("rally_end_sec"), "rally_duration_sec": None,
                     "review_scope": "shared unresolved interval; split by visual review",
                     "contact_sheets": pages,
                 })
@@ -678,7 +695,7 @@ def main() -> int:
             "next_serve_t": None if next_point is None else round(float(next_point["t"]), 3),
             "review_end_t": round(end_t, 3), "score_before": point.get("before"),
             "server": point.get("server"), "winner": point.get("winner"),
-            "score_after": point.get("after"), "rally_end_sec": None,
+            "score_after": point.get("after"), "rally_end_sec": point.get("rally_end_sec"),
             "rally_duration_sec": None, "review_scope": "single point",
             "contact_sheets": pages,
         })

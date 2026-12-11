@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -79,16 +80,24 @@ def load_review(path: Path, events: dict[int, dict[str, Any]]) -> tuple[list[dic
             timestamp = None if timestamp is None else float(timestamp)
         if dummy_point and timestamp != 0:
             raise ValueError(f"serves[{n}] dummy_point must use timestamp_sec 0")
-        if timestamp == 0 and not dummy_point:
+        if timestamp == 0 and not dummy_point and candidate is None:
             raise ValueError(f"serves[{n}] timestamp_sec 0 is reserved for dummy points")
         if timestamp is not None and timestamp != 0 and previous_t is not None and timestamp <= previous_t:
             raise ValueError("known timestamps must increase in serve order")
         if timestamp is not None and timestamp != 0:
             previous_t = timestamp
+        rally_end = raw.get("rally_end_sec")
+        if rally_end is not None:
+            if isinstance(rally_end, bool) or not isinstance(rally_end, (int, float)):
+                raise ValueError(f"serves[{n}].rally_end_sec must be a number")
+            rally_end = float(rally_end)
+            if not math.isfinite(rally_end) or timestamp is None or rally_end <= timestamp:
+                raise ValueError(f"serves[{n}].rally_end_sec must be after its serve timestamp")
         rows.append({
             "n": n, "candidate_n": candidate, "server": server, "side": side,
             "score_before": before, "t": timestamp, "event": event,
             "note": raw.get("note"), "dummy_point": dummy_point,
+            "rally_end_sec": rally_end,
         })
     if used != set(events):
         raise ValueError(f"manual review must map all accepted candidates exactly once; missing={sorted(set(events)-used)}")
@@ -167,6 +176,8 @@ def replay(rows: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, Any]:
             "side_rule_ok": side_ok, "before": score_text(before), "score_before": before,
             "winner": winner, "after": score_text(after), "score_after": after,
             "next_server": next_server,
+            "rally_end_sec": row.get("rally_end_sec"),
+            "rally_end_source": "user_video_annotation" if row.get("rally_end_sec") is not None else None,
             "serve_review_status": (
                 "dummy_score_point_not_in_video" if dummy_point else
                 event.get("review_status", "detected") if event else "manual_row_without_detected_candidate"

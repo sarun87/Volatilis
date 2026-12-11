@@ -15,7 +15,7 @@ Sample match analysis video of a game - [Watch on Youtube](https://youtu.be/7ueD
 - Detect and track two players, with the player you choose assigned identity **R** and the opponent **O**.
 - Calibrate the court from clicked line landmarks and express player positions in court metres.
 - Suggest serves, estimate rally lengths, and calculate movement, heatmaps, ready-position pose cues, and pickup evidence.
-- Let you review candidate serves, correct server and court, add missed serves or score-only points, and verify the score in a local browser UI.
+- Review candidate serves or annotate a playable video directly with single-key serve/server-side and rally-end markers, then reuse those annotations for scoring and rally timing.
 - Write subject-specific reports and optional coaching narratives from a local Ollama model or an exported context file.
 - Render an optional full-match or short-analysis video with score, heatmaps, selected rally reviews, pose, and optional TrackNet shuttle overlays.
 - Drive the pipeline from one browser dashboard: upload a match, monitor stage progress, use browser calibrations and reviews, rerun individual stages, and keep or delete each match run.

@@ -36,7 +36,7 @@ Most stages run automatically, but the following checks need your attention:
 | 6 — Rally times | Review rally end estimates against the contact sheets and video. |
 | 7–9 — Movement, pose, pickups | Inspect heatmaps, the pose sample, and pickup evidence before using these as coaching clues. |
 
-The Stage 4 UI is the main manual review point. It serves only on `127.0.0.1`; keep its terminal open while reviewing. Select **Save review** before Stage 5, then use the saved `serves_reviewed.json` and `manual_score_review.json` shown below. Do not run Stage 5 until the score list and final result are correct.
+The Stage 4 UI is the main manual review point. It serves only on `127.0.0.1`; keep its terminal open while reviewing. Choose **Candidate review** to correct proposed events, or **Video annotation** to mark serve player/court and shuttle landing/stop times during playback. Annotation shortcuts: `1` R-left, `2` R-right, `3` O-left, `4` O-right, `E` rally end, Backspace undo. A serve marks rally start. Enter initial score and final point winner, then save. Either workflow writes `serves_reviewed.json` and `manual_score_review.json` for Stage 5; video annotation also supplies rally ends to Stage 6 and completes the matching review gates in the dashboard.
 
 ## Quick navigation
 

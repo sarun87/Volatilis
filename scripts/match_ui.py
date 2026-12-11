@@ -45,9 +45,9 @@ STAGE_INFO: dict[str, dict[str, Any]] = {
     "stage2": {"label": "2 · Court calibration", "about": "Click known court lines in the browser and review the projected court overlay.", "review": True},
     "stage3": {"label": "3 · Player tracking", "about": "Track R by clothing color and O as the other player.", "review": True},
     "stage3a": {"label": "3A · Shuttle tracking (optional)", "about": "Run TrackNet in its separate environment and review the preview.", "review": True},
-    "stage4": {"label": "4 · Serve candidates", "about": "Suggest serve moments, server, and court side.", "review": True},
+    "stage4": {"label": "4 · Serve review", "about": "Review candidates or annotate serves and rally ends during playable video.", "review": True},
     "stage5": {"label": "5 · Score", "about": "Validate the reviewed serve list and score timeline.", "review": False},
-    "stage6": {"label": "6 · Rally times", "about": "Estimate rally ends and correct them against video frames.", "review": True},
+    "stage6": {"label": "6 · Rally times", "about": "Use annotated rally ends or estimate and review them against the video.", "review": True},
     "stage7": {"label": "7 · Movement", "about": "Calculate movement, heatmaps, and optional shuttle shot estimates.", "review": True},
     "stage8": {"label": "8 · Pose", "about": "Analyze selected-player pose cues and inspect the skeleton preview.", "review": True},
     "stage9": {"label": "9 · Pickup evidence", "about": "Review bends and correct likely shuttle landing side.", "review": True},
@@ -833,6 +833,24 @@ class RunManager:
                             row.update({"status": "needs_attention", "message": "Score review did not pass. See the score report and correct the serve list."})
                     except (OSError, json.JSONDecodeError):
                         row.update({"status": "failed", "message": "Stage 5 did not create points.json."})
+                elif stage == "stage6":
+                    annotation_path = run_dir / "serve_annotations.json"
+                    rally_path = run_dir / "rallies_review.json"
+                    try:
+                        annotation_data = json.loads(annotation_path.read_text(encoding="utf-8"))
+                        rally_data = json.loads(rally_path.read_text(encoding="utf-8"))
+                        annotated = annotation_data.get("source") == "user_video_annotation"
+                        rally_points = rally_data.get("points", [])
+                        complete = bool(rally_points) and all(
+                            point.get("rally_end_method") == "user_video_annotation_shuttle_landed_or_stopped"
+                            for point in rally_points
+                        )
+                        if annotated and complete:
+                            row["review_status"] = "done"
+                            row["reviewed_at"] = utc_now()
+                            row["message"] = "Rally ends came from the completed video annotation workflow."
+                    except (OSError, json.JSONDecodeError, AttributeError):
+                        pass
                 state["active_status"] = "idle"
             state["active_stage"] = None
             self.save_state(state)
@@ -1215,6 +1233,7 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
             html = html.replace("<body>", f'<body data-base-path="{api_prefix}">', 1)
             html = html.replace('fetch("/api/', 'fetch(basePath + "/api/')
             html = html.replace('`/api/', '`${basePath}/api/')
+            html = html.replace('src="/video"', f'src="{prefix}/video"')
             self.send_bytes(html.encode("utf-8"), "text/html; charset=utf-8")
             return
         local = subpath
@@ -1231,6 +1250,8 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
                 self.send_bytes(app.preview_frame(timestamp), "image/jpeg")
             except (ValueError, cv2.error) as error:
                 self.send_json({"error": str(error)}, 400)
+        elif local == "/video":
+            self.send_file(app.video_path)
         elif local.startswith("/assets/"):
             name = local.rsplit("/", 1)[-1]
             if not re.fullmatch(r"candidate_\d{4}(?:_zoom)?\.jpg", name):
@@ -1366,7 +1387,7 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
                 state = self.manager.create_run(self.read_json())
                 self.send_json(state, 201)
                 return
-            match = re.fullmatch(r"/api/runs/([a-z0-9-]+)/(upload|settings|stage|stage-rerun|stop|continue|reviewed|review/(stage[0-9a]+)|calibration/(court|net-plane)|stage4/api/save)", path)
+            match = re.fullmatch(r"/api/runs/([a-z0-9-]+)/(upload|settings|stage|stage-rerun|stop|continue|reviewed|review/(stage[0-9a]+)|calibration/(court|net-plane)|stage4/api/save|stage4/api/save-annotations)", path)
             if not match:
                 self.send_json({"error": "not found"}, 404)
                 return
@@ -1447,6 +1468,23 @@ class MatchRequestHandler(BaseHTTPRequestHandler):
                         stage4_row.pop("pre_stale_status", None)
                         stage4_row.pop("pre_stale_review_status", None)
                         stage4_row.update({"status": "completed", "review_status": "done", "reviewed_at": utc_now(), "message": "Serve and score review saved."})
+                        self.manager.invalidate(state, "stage4")
+                        self.manager.save_state(state)
+                    self.send_json(result)
+                finally:
+                    self.manager.end_review_save()
+                return
+            if action == "stage4/api/save-annotations":
+                self.manager.begin_review_save()
+                try:
+                    app = self.manager.serve_app(run_id)
+                    result = app.save_annotations(self.read_json(2_000_000))
+                    with self.manager.lock:
+                        state = self.manager.read_state(run_id)
+                        stage4_row = state["stages"]["stage4"]
+                        stage4_row.pop("pre_stale_status", None)
+                        stage4_row.pop("pre_stale_review_status", None)
+                        stage4_row.update({"status": "completed", "review_status": "done", "reviewed_at": utc_now(), "message": "Video annotations saved; serve review completed."})
                         self.manager.invalidate(state, "stage4")
                         self.manager.save_state(state)
                     self.send_json(result)

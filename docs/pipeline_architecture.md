@@ -47,7 +47,7 @@ The main dashboard is `scripts/match_ui.py`. It runs one stage at a time, retain
 | 2 — Calibration | Fit a homography from court metres to image pixels. | Click visible landmarks in the browser or desktop tool. Check that projected court lines sit on the actual court. Recalibrate after any camera move. |
 | 3 — Tracking | Track both players in court metres. Clothing color identifies the selected player as R; the other player is O. | Confirm the contact sheet labels the intended player as R throughout the match. The browser review can swap R/O tracks globally if needed. R can be on either half. |
 | 3A — TrackNet (optional) | Detect shuttle image coordinates, with preview and normalized JSON. | Inspect the preview and court tags. Adjacent-court switches and missing observations remain possible. |
-| 4 — Serves | Propose serve candidates and estimate server and service court. | Review candidates in the browser UI. Correct false candidates, identity/side, and missed video serves. |
+| 4 — Serves | Propose serve candidates and estimate server and service court. | Choose candidate review or video annotation. Annotation records server, server-perspective court, serve start, and shuttle landing/stop time during playback. |
 | Stage 4 UI | Review service candidates and edit the scoring draft in a local browser. | Save the reviewed serve list and score draft before Stage 5. |
 | 5 — Score | Replay singles scoring rules and validate the full score timeline. | Confirm all video serves, manual missed serves, score-only points, and the final score. |
 | 6 — Rally times | Estimate serve and rally-end timestamps; create review sheets. | Check the end of each rally against video; correct obvious estimates. |
@@ -62,7 +62,7 @@ The main dashboard is `scripts/match_ui.py`. It runs one stage at a time, retain
 
 Serve detection is a candidate generator, not the source of truth. In the dashboard, Stage 4 review is embedded after candidate generation. For command-line workflows, start `scripts/stage4_review_ui.py` with the same proxy, `players.json`, `serves.json`, and review directory. Both browser interfaces bind to `127.0.0.1` by default.
 
-For each candidate, the UI shows an overview plus unannotated zoom crops for seeing the players' racket orientation. Use it to:
+The Stage 4 UI offers two parallel workflows. **Candidate review** shows an overview plus unannotated zoom crops for seeing racket orientation. Use it to:
 
 1. Accept or reject the candidate.
 2. Set which identity served (R or O) and which service side they occupied.
@@ -70,6 +70,8 @@ For each candidate, the UI shows an overview plus unannotated zoom crops for see
 4. Add an untimed score-only point with timestamp zero if the match score omitted a point.
 5. Check the score sequence and enter the match's final score and final point winner.
 6. Press **Save review**, then run Stage 5 with the resulting `serves_reviewed.json` and `manual_score_review.json`.
+
+Alternatively choose **Video annotation** to play the proxy and mark events in one pass. Keys `1`–`4` mean R-left, R-right, O-left, and O-right serve; `E` marks when the shuttle lands or stops; Backspace undoes the last annotation. A serve also marks the rally start. Enter the initial score and use the existing final-winner field. Save annotations to create the same Stage 5 inputs and pass rally-end times into Stage 6. When annotations are valid, the dashboard completes the equivalent Stage 4 and Stage 6 review gates automatically. Candidate review remains independently available.
 
 Keep the UI's terminal open while reviewing. A missed video serve needs a timestamp for rally/video analysis. A score-only point changes the score progression but is excluded from video-time analysis. The dashboard also hosts the remaining manual reviews: rally-end edits, shot-count corrections, pickup-side choices, coaching category selection, and the coach narrative. See [Command Pipeline](command_pipeline.md#browser-dashboard-recommended) for launch instructions and [Command Pipeline](command_pipeline.md#stage-4-serve-candidates) for direct CLI commands.
 

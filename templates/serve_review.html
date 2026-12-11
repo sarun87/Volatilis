@@ -65,6 +65,18 @@
     .error { color:var(--red); }
     #saveStatus { margin-left:10px; font-size:13px; }
     .bottom { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:15px; }
+    .workflow-tabs { display:flex; gap:8px; margin-bottom:14px; }
+    .workflow-tabs button.active { border-color:var(--accent); color:var(--accent); }
+    .annotation-workflow { display:none; }
+    body.annotation-mode .candidate-workflow { display:none; }
+    body.annotation-mode .annotation-workflow { display:block; }
+    .video-layout { display:grid; grid-template-columns:minmax(0,2fr) minmax(280px,1fr); gap:16px; }
+    video { width:100%; max-height:72vh; background:#05070a; border-radius:8px; }
+    .annotation-keys { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
+    .annotation-keys button { min-width:125px; }
+    .annotation-list { max-height:58vh; overflow:auto; }
+    .annotation-list td input { width:90px; }
+    #annotationClock { color:var(--accent); font-variant-numeric:tabular-nums; font-size:20px; }
     #manualPreview { display:none; max-width:480px; max-height:270px; border-radius:8px; margin:8px 0; border:1px solid var(--line); }
     @media (max-width:900px) { .grid { grid-template-columns:1fr; } .candidate-nav { max-height:220px; display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr)); } .candidate-form { grid-template-columns:repeat(2,minmax(120px,1fr)); } header { position:static; } }
   </style>
@@ -78,6 +90,30 @@
   <div style="display:flex;align-items:center;gap:12px"><span class="badge">LOCAL ONLY</span><button class="primary" id="saveTop">Save review</button></div>
 </header>
 <main>
+  <div class="workflow-tabs"><button id="candidateMode" class="active">Candidate review</button><button id="annotationMode">Video annotation</button></div>
+  <section class="panel score-controls section">
+    <label>Starting R score<input id="initialR" type="number" min="0" step="1" value="0"></label>
+    <label>Starting O score<input id="initialO" type="number" min="0" step="1" value="0"></label>
+    <label>Final point winner<select id="finalWinner"><option value="">Unknown / not entered</option><option>R</option><option>O</option></select></label>
+    <div class="score">Calculated final score: <strong id="finalScore">—</strong></div>
+  </section>
+  <section class="panel annotation-workflow">
+    <h2>Annotate serves and rally ends during playback</h2>
+    <p class="sub">Serve keys also mark each rally start. Service court is from the server's perspective. Mark rally end when the shuttle lands or stops.</p>
+    <div class="video-layout section">
+      <div><video id="annotationVideo" controls preload="metadata"><source src="/video" type="video/mp4"></video>
+        <p class="sub">Proxy time <strong id="annotationClock">0.000s</strong> · keys: 1 R-left, 2 R-right, 3 O-left, 4 O-right, E rally end, Backspace undo.</p>
+        <div class="annotation-keys">
+          <button data-serve="R:left">1 · R serves left</button><button data-serve="R:right">2 · R serves right</button>
+          <button data-serve="O:left">3 · O serves left</button><button data-serve="O:right">4 · O serves right</button>
+          <button id="markRallyEnd">E · Rally end</button><button id="undoAnnotation">Undo</button>
+        </div>
+        <button class="primary" id="saveAnnotations">Save annotations and complete Stage 4 review</button><span id="annotationStatus" class="sub" style="margin-left:10px"></span>
+      </div>
+      <div><h3>Recorded events</h3><p class="sub">Adjust timestamps or remove an event before saving.</p><div class="timeline-wrap annotation-list"><table><thead><tr><th>Event</th><th>Time (s)</th><th></th></tr></thead><tbody id="annotationEvents"></tbody></table></div></div>
+    </div>
+  </section>
+  <div class="candidate-workflow">
   <div class="grid">
     <section class="panel">
       <div class="candidate-header"><div><h2>Candidates</h2><p class="sub" id="candidateCount"></p></div><span class="badge">R / O</span></div>
@@ -111,12 +147,6 @@
   <section class="panel section">
     <h2>Serve order and score</h2>
     <p class="sub" style="margin-bottom:14px">Rows are ordered by timestamp. The next serve's server determines the previous rally winner, so score-before values recalculate when you correct or insert a serve.</p>
-    <div class="score-controls">
-      <label>Starting R score<input id="initialR" type="number" min="0" step="1"></label>
-      <label>Starting O score<input id="initialO" type="number" min="0" step="1"></label>
-      <label>Final point winner<select id="finalWinner"><option value="">Unknown / not entered</option><option>R</option><option>O</option></select></label>
-      <div class="score">Calculated final score: <strong id="finalScore">—</strong></div>
-    </div>
     <div class="add-row">
       <h3>Add a missed serve visible in the video</h3>
       <label>Proxy timestamp (seconds)<input id="manualTime" type="number" min="0.001" step="0.01" placeholder="e.g. 145.2"></label>
@@ -146,11 +176,14 @@
       <div><span id="saveStatus"></span><button class="primary" id="saveBottom">Save review</button></div>
     </div>
   </section>
+  </div>
 </main>
 <script>
 const basePath = document.body.dataset.basePath || "";
 const $ = (id) => document.getElementById(id);
 let state, candidates = [], timeline = [], selectedId = null, manualCounter = 0, dummyCounter = 0;
+let annotationEvents = [];
+let annotationDraftKey = "";
 
 function candidateById(id) { return candidates.find((row) => row.candidate_n === id); }
 function entryTime(entry) {
@@ -339,6 +372,41 @@ function useRacketCue() {
 
 function setStatus(message,kind="") { const node=$("saveStatus"); node.textContent=message; node.className=kind; }
 
+function annotationStatus(message, kind="") { const node=$("annotationStatus"); node.textContent=message; node.className=`sub ${kind}`; }
+function renderAnnotations() {
+  const body=$("annotationEvents"); body.innerHTML="";
+  annotationEvents.forEach((event,index)=>{
+    const label=event.kind==="serve"?`${event.server} serves ${event.side}`:"Rally end (shuttle landed/stopped)";
+    const row=document.createElement("tr");
+    row.innerHTML=`<td>${esc(label)}</td><td><input type="number" min="0" step="0.001" value="${Number(event.t).toFixed(3)}" data-annotation-time="${index}"></td><td><button class="small danger" data-annotation-delete="${index}">×</button></td>`;
+    body.appendChild(row);
+  });
+  body.querySelectorAll("[data-annotation-time]").forEach(input=>input.onchange=()=>{annotationEvents[Number(input.dataset.annotationTime)].t=Number(input.value);persistAnnotationDraft();renderAnnotations();});
+  body.querySelectorAll("[data-annotation-delete]").forEach(button=>button.onclick=()=>{annotationEvents.splice(Number(button.dataset.annotationDelete),1);persistAnnotationDraft();renderAnnotations();});
+}
+function persistAnnotationDraft() { if(annotationDraftKey) localStorage.setItem(annotationDraftKey,JSON.stringify(annotationEvents)); }
+function annotateServe(server,side) {
+  const timestamp=Number($("annotationVideo").currentTime.toFixed(3));
+  annotationEvents.push({kind:"serve",server,side,t:timestamp}); persistAnnotationDraft(); renderAnnotations();
+  annotationStatus(`${server} serves ${side} at ${timestamp.toFixed(3)}s`);
+}
+function annotateRallyEnd() {
+  const timestamp=Number($("annotationVideo").currentTime.toFixed(3));
+  annotationEvents.push({kind:"rally_end",t:timestamp}); persistAnnotationDraft(); renderAnnotations();
+  annotationStatus(`Rally end at ${timestamp.toFixed(3)}s`);
+}
+function undoAnnotation() { if(annotationEvents.length){annotationEvents.pop();persistAnnotationDraft();renderAnnotations();annotationStatus("Last annotation undone.");} }
+async function saveAnnotations() {
+  const payload={events:annotationEvents,initial_score:{R:Number($("initialR").value),O:Number($("initialO").value)},final_point_winner:$("finalWinner").value||null};
+  annotationStatus("Saving annotations…");
+  try {
+    const response=await fetch("/api/save-annotations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const result=await response.json(); if(!response.ok) throw new Error(result.error||"save failed");
+    state.annotation_events=annotationEvents; annotationStatus(`Saved ${result.serve_count} serves. Stage 4 review is complete.`,"success");
+    persistAnnotationDraft();
+  } catch(error) { annotationStatus(error.message,"error"); }
+}
+
 async function previewTimestamp() {
   const time=Number($("manualTime").value);
   if (!Number.isFinite(time) || time<=0) { setStatus("Enter a positive proxy timestamp first.","error"); return; }
@@ -384,6 +452,8 @@ async function saveReview() {
     const result=await response.json();
     if (!response.ok) throw new Error(result.error||"save failed");
     state.paths.reviewed_serves=result.reviewed_serves; state.paths.manual_review=result.manual_review;
+    annotationEvents=[]; localStorage.removeItem(annotationDraftKey); renderAnnotations();
+    state.annotation_initial_score=null; state.annotation_final_point_winner=null;
     setStatus(`Saved ${result.accepted_candidate_count} accepted candidates and ${result.point_count} score rows.`,"success");
   } catch(error) { setStatus(error.message,"error"); }
 }
@@ -394,6 +464,11 @@ async function init() {
     if (state.error) throw new Error(state.error);
     candidates=state.candidates;
     timeline=state.timeline;
+    annotationDraftKey=`volatilis-serve-annotations:${state.paths.reviewed_serves}`;
+    annotationEvents=state.annotation_events||[];
+    if(!annotationEvents.length) { try { annotationEvents=JSON.parse(localStorage.getItem(annotationDraftKey)||"[]"); } catch { annotationEvents=[]; } }
+    if(state.annotation_initial_score){$("initialR").value=state.annotation_initial_score.R||0;$("initialO").value=state.annotation_initial_score.O||0;}
+    $("finalWinner").value=state.annotation_final_point_winner||state.final_point_winner||"";
     $("videoLabel").textContent=`${state.video_name} · proxy duration ${state.video_duration_sec.toFixed(1)}s`;
     $("initialR").value=state.initial_score.R;
     $("initialO").value=state.initial_score.O;
@@ -403,9 +478,23 @@ async function init() {
       if (!present) insertByTime({kind:"candidate",candidate_n:candidate.candidate_n});
     }
     selectedId=candidates[0]?.candidate_n??null;
-    renderNav(); renderCandidate(); renderTimeline();
+    renderNav(); renderCandidate(); renderTimeline(); renderAnnotations();
   } catch(error) { setStatus(error.message,"error"); }
 }
+
+$("annotationVideo").addEventListener("timeupdate",()=>$("annotationClock").textContent=`${$("annotationVideo").currentTime.toFixed(3)}s`);
+document.querySelectorAll("[data-serve]").forEach(button=>button.onclick=()=>{const [server,side]=button.dataset.serve.split(":");annotateServe(server,side);});
+$("markRallyEnd").onclick=annotateRallyEnd; $("undoAnnotation").onclick=undoAnnotation; $("saveAnnotations").onclick=saveAnnotations;
+$("candidateMode").onclick=()=>{document.body.classList.remove("annotation-mode");$("candidateMode").classList.add("active");$("annotationMode").classList.remove("active");if(state){$("initialR").value=state.initial_score.R;$("initialO").value=state.initial_score.O;$("finalWinner").value=state.final_point_winner||"";}};
+$("annotationMode").onclick=()=>{document.body.classList.add("annotation-mode");$("annotationMode").classList.add("active");$("candidateMode").classList.remove("active");if(state){const start=state.annotation_initial_score||state.initial_score;$("initialR").value=start.R||0;$("initialO").value=start.O||0;$("finalWinner").value=state.annotation_final_point_winner||state.final_point_winner||"";}};
+document.addEventListener("keydown",event=>{
+  if(event.target.matches("input,select,textarea")||event.ctrlKey||event.metaKey||event.altKey) return;
+  if(!document.body.classList.contains("annotation-mode")) return;
+  const key=event.key.toLowerCase(); const shortcuts={"1":["R","left"],"2":["R","right"],"3":["O","left"],"4":["O","right"]};
+  if(shortcuts[key]) {event.preventDefault();annotateServe(...shortcuts[key]);}
+  else if(key==="e") {event.preventDefault();annotateRallyEnd();}
+  else if(key==="backspace") {event.preventDefault();undoAnnotation();}
+});
 
 $("accepted").onchange=updateCandidate;
 for (const id of ["server","side","racketR","racketO"]) $(id).onchange=updateCandidate;
@@ -415,7 +504,7 @@ $("nextCandidate").onclick=()=>{const i=candidates.findIndex(c=>c.candidate_n===
 $("previewManual").onclick=previewTimestamp;
 $("addManual").onclick=addManualServe;
 $("addDummy").onclick=addDummyPoint;
-$("saveTop").onclick=saveReview;
+$("saveTop").onclick=()=>document.body.classList.contains("annotation-mode")?saveAnnotations():saveReview();
 $("saveBottom").onclick=saveReview;
 $("initialR").oninput=renderTimeline;
 $("initialO").oninput=renderTimeline;
